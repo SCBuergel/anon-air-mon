@@ -42,19 +42,22 @@ def connect(path):
 def numbers(reading):
     """The fields that can be drawn: finite numbers with a plain name."""
     return {k: float(v) for k, v in reading.items()
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and FIELD.fullmatch(k)}
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) < 1e300 and FIELD.fullmatch(k)}
+
+
+def not_json(word):
+    raise ValueError(f"the monitor's answer holds {word}, which is not JSON")
 
 
 def store(db, ts, body):
-    """Stores one answer. False if the clock stands at or before the last reading (an old machine can start with a wrong clock)."""
-    reading = json.loads(body)
+    """Stores one answer under the time of the clock, also when that is before the last reading: an old machine can start with a wrong clock,
+    and one reading from the future must not keep out the right ones. False if there is one for this second already."""
+    reading = json.loads(body, parse_constant=not_json)
     if not isinstance(reading, dict):
         raise ValueError("the monitor's answer is not a JSON object")
-    last = db.execute("SELECT max(ts) FROM reading").fetchone()[0]
-    if last is not None and ts <= last:
-        return False
     with db:
-        db.execute("INSERT INTO reading VALUES (?, ?)", (ts, body))
+        if not db.execute("INSERT OR IGNORE INTO reading VALUES (?, ?)", (ts, body)).rowcount:
+            return False
         db.executemany(
             "INSERT INTO hourly VALUES (?, ?, 1, ?, ?, ?) ON CONFLICT (field, hour) DO UPDATE SET n = n + 1, "
             "total = total + excluded.total, low = min(low, excluded.low), high = max(high, excluded.high)",
@@ -77,7 +80,7 @@ def record(path, url, interval, timeout):
         time.sleep(interval - time.time() % interval)
         try:
             if not store(db, int(time.time()), fetch(url, timeout)):
-                raise ValueError("the clock is behind the last reading")
+                raise ValueError("there is a reading for this second already")
             if failing:
                 print("readings arrive again", flush=True)
             failing = False
@@ -106,7 +109,8 @@ def series(db, field, start, end):
 
 
 def latest(db):
-    row = db.execute("SELECT ts, body FROM reading ORDER BY ts DESC LIMIT 1").fetchone()
+    """The newest reading that is not from the future (see store)."""
+    row = db.execute("SELECT ts, body FROM reading WHERE ts <= ? ORDER BY ts DESC LIMIT 1", (int(time.time()) + 60,)).fetchone()
     return {"ts": row[0], "reading": json.loads(row[1])} if row else {"ts": None, "reading": {}}
 
 
@@ -114,17 +118,23 @@ def fields(db):
     return [r[0] for r in db.execute("SELECT DISTINCT field FROM hourly ORDER BY field")]
 
 
-def table(db, start, end):
-    """Every reading of a time range as CSV, every field that occurs in it as a column."""
-    rows = [(ts, json.loads(body)) for ts, body in
-            db.execute("SELECT ts, body FROM reading WHERE ts >= ? AND ts < ? ORDER BY ts", (start, end))]
-    names = list(dict.fromkeys(k for _, r in rows for k in r))
-    out = io.StringIO()
-    w = csv.writer(out)
-    w.writerow(["time_utc"] + names)
-    for ts, r in rows:
-        w.writerow([datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")] + [r.get(k, "") for k in names])
-    return out.getvalue()
+def table(db, start, end, write):
+    """Every reading of a time range as CSV, every field that occurs in it as a column. Row by row: a month does not fit the app's memory limit."""
+    def rows():
+        for ts, body in db.execute("SELECT ts, body FROM reading WHERE ts >= ? AND ts < ? ORDER BY ts", (start, end)):
+            yield ts, json.loads(body)
+
+    def line(values):
+        out = io.StringIO()
+        csv.writer(out).writerow(values)
+        write(out.getvalue().encode("utf-8", "replace"))
+    db.execute("BEGIN")     # both passes see the same readings
+    names = {}
+    for _, reading in rows():
+        names.update(dict.fromkeys(reading))
+    line(["time_utc", *names])
+    for ts, reading in rows():
+        line([datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")] + [reading.get(k, "") for k in names])
 
 
 def handler(path):
@@ -134,13 +144,11 @@ def handler(path):
         def log_message(self, *_):
             pass
 
-        def answer(self, status, kind, body, extra=()):
+        def answer(self, status, kind, body):
             self.send_response(status)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            for k, v in extra:
-                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
@@ -173,8 +181,15 @@ def handler(path):
                     return self.json({"error": "needs from and to in Unix seconds (CSV: at most 32 days), and a field for a series"}, 400)
                 if url.path == "/api/series":
                     return self.json(series(db, q["field"], start, end))
-                return self.answer(200, "text/csv; charset=utf-8", table(db, start, end).encode(),
-                                   [("Content-Disposition", 'attachment; filename="air.csv"')])
+                self.send_response(200)     # without a length: the end of the connection ends the file
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="air.csv"')
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                out = io.BufferedWriter(self.wfile, 1 << 16)
+                table(db, start, end, out.write)
+                out.detach()        # writes the rest, and leaves the connection open for the server to close
+                return None
             finally:
                 db.close()
 
