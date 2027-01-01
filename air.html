@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Air</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: light; --page:#f6f6f5; --card:#fff; --ink:#191919; --soft:#666; --line:#e4e4e2; --series:#257de0; --bad:#dc3c3d; }
+@media (prefers-color-scheme: dark) { :root { color-scheme: dark; --page:#101010; --card:#191919; --ink:#efefef; --soft:#9c9c9c; --line:#303030; --series:#338ced; --bad:#dc3c3d; } }
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 1200px; padding: 20px 16px 48px; background: var(--page); color: var(--ink); font: 15px/1.45 system-ui, sans-serif; }
+h1 { font-size: 22px; margin: 0; }
+#state { color: var(--soft); margin: 2px 0 16px; }
+#state.bad::before { content: "⚠ "; color: var(--bad); }
+.row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; align-items: center; }
+button, select, .row a { font: inherit; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; text-decoration: none; }
+button[aria-pressed=true] { border-color: var(--series); box-shadow: inset 0 0 0 1px var(--series); }
+:focus-visible { outline: 2px solid var(--series); outline-offset: 2px; }
+#charts { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); transition: opacity .15s; }
+#charts.loading { opacity: .5; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; position: relative; min-width: 0; }
+h2 { font-size: 14px; font-weight: 500; margin: 0; color: var(--soft); }
+.now { font-size: 26px; font-weight: 600; }
+.now small { font-size: 14px; font-weight: 400; color: var(--soft); }
+svg { display: block; width: 100%; height: 170px; touch-action: pan-y; }
+svg text { fill: var(--soft); font-size: 11px; }
+.grid { stroke: var(--line); } .cross { stroke: var(--soft); }
+.mean { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; }
+.band { fill: var(--series); opacity: .16; }
+.dot { fill: var(--series); stroke: var(--card); stroke-width: 2; }
+.tip { position: absolute; pointer-events: none; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; font-size: 12px; white-space: nowrap; box-shadow: 0 2px 8px #0003; }
+.tip b { font-size: 14px; display: block; } .tip span { color: var(--soft); display: block; }
+details { margin-top: 20px; } table { border-collapse: collapse; margin-top: 8px; } td { padding: 3px 18px 3px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<h1>Air</h1>
+<p id="state" role="status">Loading</p>
+<div class="row">
+  <span id="ranges" class="row" style="margin:0" role="group" aria-label="Time range"></span>
+  <label>Also show <select id="more"><option value="">nothing else</option></select></label>
+  <a id="csv" href="#">Readings as CSV</a>
+</div>
+<div id="charts"></div>
+<details><summary>Latest reading, every field</summary><table><tbody id="all"></tbody></table></details>
+<script>
+"use strict";
+// Each chart takes the first of its fields that the monitor sends, so new firmware with fewer fields still works.
+const CHARTS = [
+  ["CO₂", "ppm", ["rco2"], 0], ["Fine dust PM2.5", "µg/m³", ["pm02Compensated", "pm02"], 1],
+  ["Temperature", "°C", ["atmpCompensated", "atmp"], 1], ["Humidity", "%", ["rhumCompensated", "rhum"], 0],
+  ["VOC index", "", ["tvocIndex"], 0], ["NOx index", "", ["noxIndex"], 1],
+  ["Dust PM1", "µg/m³", ["pm01"], 1], ["Dust PM10", "µg/m³", ["pm10"], 1]];
+const RANGES = [["Day", 86400], ["Week", 7 * 86400], ["Month", 30 * 86400], ["Year", 365 * 86400], ["5 years", 5 * 365 * 86400]];
+const $ = id => document.getElementById(id), NS = "http://www.w3.org/2000/svg";
+let span = 86400, last = {ts: null, reading: {}}, turn = 0;
+const get = async url => { const r = await fetch(url, {cache: "no-store"}); if (!r.ok) throw new Error(r.status); return r.json(); };
+const el = (name, attrs = {}, text) => { const e = document.createElementNS(NS, name); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text !== undefined) e.textContent = text; return e; };
+const html = (name, cls, text) => { const e = document.createElement(name); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+const num = (v, d) => v.toLocaleString("en-GB", {minimumFractionDigits: d, maximumFractionDigits: d});
+const when = t => new Date(t * 1000).toLocaleString("en-GB", {day: "numeric", month: "short", year: span > 2e7 ? "numeric" : undefined, hour: span > 2e7 ? undefined : "2-digit", minute: span > 2e7 ? undefined : "2-digit"});
+const tick = t => new Date(t * 1000).toLocaleString("en-GB", span <= 86400 ? {hour: "2-digit", minute: "2-digit"} : span < 2e7 ? {day: "numeric", month: "short"} : {month: "short", year: "2-digit"});
+
+function niceStep(x) { const p = 10 ** Math.floor(Math.log10(x)); return [1, 2, 5, 10].find(m => m * p >= x) * p; }
+
+function draw(card, [title, unit, , digits], data, from, to) {
+  card.replaceChildren(html("h2", "", title));
+  const now = html("div", "now"), value = last.reading[data.field];
+  now.append(typeof value === "number" ? num(value, digits) : "no reading", html("small", "", typeof value === "number" && unit ? " " + unit : ""));
+  card.append(now);
+  const pts = data.points, W = Math.max(260, card.clientWidth - 30), H = 170, L = 40, R = 8, T = 8, B = 22;
+  if (!pts.length) { card.append(html("p", "", "No readings in this time range.")); return; }
+  let lo = Math.min(...pts.map(p => p[2])), hi = Math.max(...pts.map(p => p[3]));
+  const step = niceStep(Math.max(hi - lo, digits ? 1 : 4) / 3);
+  lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step; if (hi === lo) hi += step;
+  const x = t => L + (t - from) / (to - from) * (W - L - R), y = v => T + (hi - v) / (hi - lo) * (H - T - B);
+  const svg = el("svg", {viewBox: `0 0 ${W} ${H}`, tabindex: 0, role: "img", "aria-label": `${title}, lowest ${num(Math.min(...pts.map(p => p[2])), digits)}, highest ${num(Math.max(...pts.map(p => p[3])), digits)} ${unit}. Arrow keys read single values.`});
+  for (let v = lo; v <= hi + step / 2; v += step) {
+    svg.append(el("line", {class: "grid", x1: L, x2: W - R, y1: y(v), y2: y(v)}), el("text", {x: L - 6, y: y(v) + 4, "text-anchor": "end"}, num(v, step < 1 ? 1 : 0)));
+  }
+  for (let i = 0; i < 4; i++) { const t = from + (to - from) * (i + .5) / 4; svg.append(el("text", {x: x(t), y: H - 5, "text-anchor": "middle"}, tick(t))); }
+  // A gap in the readings is a gap in the line.
+  const runs = []; pts.forEach((p, i) => { if (!i || p[0] - pts[i - 1][0] > data.step * 2.5) runs.push([]); runs.at(-1).push(p); });
+  for (const r of runs) {
+    const line = r.map(p => `${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join(" ");
+    if (data.step > 60 && r.length > 1) svg.append(el("polygon", {class: "band", points: r.map(p => `${x(p[0]).toFixed(1)},${y(p[3]).toFixed(1)}`).concat(r.slice().reverse().map(p => `${x(p[0]).toFixed(1)},${y(p[2]).toFixed(1)}`)).join(" ")}));
+    svg.append(r.length > 1 ? el("polyline", {class: "mean", points: line}) : el("circle", {class: "dot", r: 3, cx: x(r[0][0]), cy: y(r[0][1])}));
+  }
+  const cross = el("line", {class: "cross", y1: T, y2: H - B}), dot = el("circle", {class: "dot", r: 5}), tip = html("div", "tip");
+  let at = pts.length - 1;
+  const show = i => {
+    at = Math.max(0, Math.min(pts.length - 1, i)); const p = pts[at], px = x(p[0]);
+    cross.setAttribute("x1", px); cross.setAttribute("x2", px); dot.setAttribute("cx", px); dot.setAttribute("cy", y(p[1])); svg.append(cross, dot);
+    tip.replaceChildren(html("b", "", `${num(p[1], digits)} ${unit}`));
+    if (data.step > 60) tip.append(html("span", "", `${num(p[2], digits)} to ${num(p[3], digits)}`));
+    tip.append(html("span", "", when(p[0]))); card.append(tip);
+    const left = svg.offsetLeft + px * svg.clientWidth / W; tip.style.top = svg.offsetTop + "px";
+    tip.style.left = (left + tip.offsetWidth + 20 > card.clientWidth ? left - tip.offsetWidth - 10 : left + 10) + "px";
+  };
+  const hide = () => { cross.remove(); dot.remove(); tip.remove(); };
+  svg.addEventListener("pointermove", e => {
+    const b = svg.getBoundingClientRect(), t = from + ((e.clientX - b.left) * W / b.width - L) / (W - L - R) * (to - from);
+    let a = 0, z = pts.length - 1; while (a < z) { const m = (a + z) >> 1; pts[m][0] < t ? a = m + 1 : z = m; }
+    show(a && t - pts[a - 1][0] < pts[a][0] - t ? a - 1 : a);
+  });
+  svg.addEventListener("pointerleave", hide); svg.addEventListener("blur", hide); svg.addEventListener("focus", () => show(at));
+  svg.addEventListener("keydown", e => { const d = {ArrowLeft: -1, ArrowRight: 1}[e.key]; if (d) { e.preventDefault(); show(at + d); } });
+  card.append(svg);
+}
+
+async function load() {
+  const mine = ++turn; $("charts").classList.add("loading");
+  try {
+    last = await get("/api/latest");
+    const to = Math.ceil(Date.now() / 60000) * 60, from = to - span, extra = $("more").value;
+    const charts = extra ? CHARTS.concat([[extra, "", [extra], 1]]) : CHARTS;
+    const data = await Promise.all(charts.map(c => get(`/api/series?field=${c[2].find(f => f in last.reading) || c[2].at(-1)}&from=${from}&to=${to}`)));
+    if (mine !== turn) return;
+    while ($("charts").children.length > charts.length) $("charts").lastChild.remove();
+    while ($("charts").children.length < charts.length) $("charts").append(html("section"));
+    charts.forEach((c, i) => draw($("charts").children[i], c, data[i], from, to));
+    const age = last.ts ? Date.now() / 1000 - last.ts : Infinity;
+    $("state").className = age > 300 ? "bad" : "";
+    $("state").textContent = last.ts ? `Last reading ${new Date(last.ts * 1000).toLocaleString("en-GB")}${age > 300 ? ". The monitor has not answered since." : ""}` : "No reading yet.";
+    $("csv").href = `/api/readings.csv?from=${to - Math.min(span, 31 * 86400)}&to=${to}`;
+    $("csv").textContent = `Readings as CSV (last ${Math.min(span, 31 * 86400) / 86400} days)`.replace("1 days", "1 day").replace("31 day)", "31 days)");
+    $("all").replaceChildren(...Object.entries(last.reading).map(([k, v]) => { const tr = html("tr"); tr.append(html("td", "", k), html("td", "", typeof v === "object" ? JSON.stringify(v) : String(v))); return tr; }));
+  } catch (e) { if (mine === turn) { $("state").className = "bad"; $("state").textContent = "The server does not answer. Shown values may be old."; } }
+  finally { if (mine === turn) $("charts").classList.remove("loading"); }
+}
+
+for (const [name, s] of RANGES) {
+  const b = html("button", "", name); b.setAttribute("aria-pressed", s === span);
+  b.onclick = () => { span = s; for (const o of $("ranges").children) o.setAttribute("aria-pressed", o === b); load(); };
+  $("ranges").append(b);
+}
+$("more").onchange = load;
+get("/api/fields").then(names => { const drawn = new Set(CHARTS.flatMap(c => c[2])); for (const n of names) if (!drawn.has(n)) { const o = html("option", "", n); o.value = n; $("more").append(o); } }).catch(() => {});
+let width = innerWidth; addEventListener("resize", () => { if (innerWidth !== width) { width = innerWidth; load(); } });
+load(); setInterval(() => { if (!document.hidden) load(); }, 60000);
+</script>
+</body>
+</html>
